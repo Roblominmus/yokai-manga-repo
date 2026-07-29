@@ -1,0 +1,8 @@
+# secrets — never commit
+.env
+.groq_key
+*.candidate
+
+# python
+__pycache__/
+report.json

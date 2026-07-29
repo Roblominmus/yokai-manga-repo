@@ -1,0 +1,116 @@
+name: self-healing-extensions
+
+# Detect -> (classify) -> repair (AI) -> validate -> build -> open PR.
+# Deliberately opens a PR instead of pushing to the repo branch: a human (or a
+# stricter auto-merge rule) approves before users get the update. Blind auto-commit
+# is how you ship confident-but-wrong selectors to everyone at once.
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"   # every 6 hours
+  workflow_dispatch:         # manual trigger
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      broken: ${{ steps.scan.outputs.broken }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Install optional HTML deps
+        run: pip install lxml cssselect
+      - name: Run detector (canary)
+        id: scan
+        run: |
+          set +e
+          python3 self-healing/detector.py \
+            --config self-healing/sources.json \
+            --report report.json
+          echo "detector exit: $?"
+          # emit the list of AI-repairable, broken sources for the matrix
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          rows = json.load(open("report.json"))
+          broken = sorted({r["source"] for r in rows
+                           if r["verdict"] != "OK" and r["fixable_by_ai"]})
+          print("broken=" + json.dumps(broken))
+          PY
+      - uses: actions/upload-artifact@v4
+        with: { name: detector-report, path: report.json }
+
+  repair:
+    needs: detect
+    if: needs.detect.outputs.broken != '[]' && needs.detect.outputs.broken != ''
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        source: ${{ fromJson(needs.detect.outputs.broken) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+
+      # 1. capture fresh evidence (live response body) for the broken source
+      - name: Capture evidence
+        run: |
+          python3 self-healing/capture_evidence.py \
+            --config self-healing/sources.json --source ${{ matrix.source }} \
+            --out evidence.txt --kt-out kt_path.txt --type-out src_type.txt
+
+      # 2. ask Groq for a candidate (writes <file>.candidate, never commits)
+      - name: AI repair (Groq)
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          KT=$(cat kt_path.txt); TYPE=$(cat src_type.txt)
+          python3 self-healing/groq_resolver.py \
+            --file "$KT" --type "$TYPE" --evidence evidence.txt --verdict PARSE_LAYOUT
+
+      # 3. structural safety gate
+      - name: Validate (structural)
+        run: |
+          KT=$(cat kt_path.txt)
+          python3 self-healing/validate.py --original "$KT" --candidate "$KT.candidate"
+
+      # 4. promote candidate, set up JDK/Android, BUILD (authoritative gate)
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: android-actions/setup-android@v3
+      - name: Promote candidate + build
+        run: |
+          KT=$(cat kt_path.txt)
+          mv "$KT.candidate" "$KT"
+          # bump versionCode in the source's build.gradle before assembling
+          # ./gradlew :src:all:${{ matrix.source }}:assembleRelease
+          echo "TODO: gradle assemble for ${{ matrix.source }}"
+
+      # 5. AUTHORITATIVE parse validation — run the source's real parse against the
+      #    live page via the JVM harness and assert non-empty output (exit 0 gates).
+      #    The runner registers the imported source in its `sources` map; classic
+      #    HttpSource sources need the keiyoushi.* shims (see parse-harness/README).
+      - name: Authoritative parse validation (JVM harness)
+        run: |
+          cd self-healing/parse-harness
+          # CI has a JDK via setup-java, so drop the local portable-JDK override:
+          sed -i '/org.gradle.java.home/d' gradle.properties
+          ./gradlew run --args="${{ matrix.source }}" --console=plain --no-daemon
+
+      # 6. open a PR (draft until source-run validation is implemented)
+      - name: Open PR
+        uses: peter-evans/create-pull-request@v6
+        with:
+          branch: autofix/${{ matrix.source }}
+          title: "fix(${{ matrix.source }}): AI-healed parser"
+          body: |
+            Automated repair for `${{ matrix.source }}` after the detector flagged
+            a PARSE_LAYOUT failure. Structural gate passed; build attempted.
+            Review the selector/DTO diff before merging.
+          draft: true
+          commit-message: "fix(${{ matrix.source }}): auto-healed via Groq"

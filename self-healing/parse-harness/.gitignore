@@ -1,0 +1,4 @@
+.gradle/
+build/
+# the portable JDK and its tarball live at the workspace root, not here:
+# /jdk21/  /jdk21.tar.gz
